@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Fairy Visualizer — Keyboard & Face Mode</title>
+<style>
+  :root{
+    --bg:#0a0f1e; --ink:#e9f0ff; --muted:#98a6c6; --card:rgba(255,255,255,.06); --stroke:rgba(255,255,255,.14);
+    --glow1:#a7e1ff; --glow2:#ffd6ff; --glow3:#caffbf; --glow4:#fff3b0;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;background:radial-gradient(1200px 800px at 20% -10%,#111a33,#0a0f1e);color:var(--ink);font-family:ui-sans-serif,system-ui,Segoe UI,Roboto,Helvetica,Arial}
+  .wrap{display:grid;grid-template-columns:1fr 320px;gap:12px;min-height:100%;padding:12px}
+  @media(max-width:980px){.wrap{grid-template-columns:1fr}.panel{order:2}}
+  canvas{width:100%;height:100%;display:block;border-radius:16px;box-shadow:0 10px 40px rgba(0,0,0,.45);background:linear-gradient(#0a0f1e,#0a1325)}
+  .panel{display:flex;flex-direction:column;gap:12px}
+  .card{background:var(--card);border:1px solid var(--stroke);border-radius:14px;padding:12px}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .title{font-weight:700;letter-spacing:.2px}
+  button{all:unset;cursor:pointer;padding:10px 12px;border-radius:10px;background:#0e1a37;border:1px solid var(--stroke)}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  label{font-size:12px;color:var(--muted)}
+  input[type="range"],select{width:100%}
+  .kbd{font-family:ui-monospace,Consolas,monospace;background:#0d162c;border:1px solid var(--stroke);padding:1px 6px;border-radius:6px}
+  #status{font-size:12px;color:#ffd3d3;margin-top:8px;line-height:1.3}
+  video#cam{position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <canvas id="view"></canvas>
+  <aside class="panel">
+    <div class="card">
+      <div class="row"><div class="title">Fairy Visualizer</div><span class="kbd">Keyboard + Face</span></div>
+      <div style="font-size:12px;color:var(--muted);margin-top:6px">
+        <b>Keyboard Mode:</b> Her tuşa bastığında ekranda bir <i>sparkle</i> çıkar ve nota çalar.<br/>
+        <b>Face Mode (opsiyon):</b> Kamerayı açarsan yüzünü bulut/kanat aurasıyla bir peri'ye dönüştürür.
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button id="btnStart">Enable Audio (+ Camera for Face Mode)</button>
+        <button id="btnFace">Face Mode: Off</button>
+      </div>
+      <div id="status"></div>
+    </div>
+    <div class="card">
+      <div class="row"><div>Sparkle sayısı (patlama)</div><span id="burstV">24</span></div>
+      <input id="burst" type="range" min="6" max="60" value="24"/>
+      <div class="row"><div>İz (trail)</div><span id="trailV">0.85</span></div>
+      <input id="trail" type="range" min="0.5" max="0.98" step="0.01" value="0.85"/>
+      <div class="row"><div>Reverb</div><span id="revV">0.35</span></div>
+      <input id="rev" type="range" min="0" max="0.85" step="0.01" value="0.35"/>
+      <div class="row"><div>Skala</div>
+        <select id="scaleSel">
+          <option value="pentD">D maj pentatonic</option>
+          <option value="minorA">A natural minor</option>
+          <option value="wholetone">Whole tone</option>
+        </select>
+      </div>
+      <div class="row"><div>Ses</div>
+        <label><input id="soundOn" type="checkbox" checked/> açık</label>
+      </div>
+    </div>
+    <div class="card" style="font-size:12px;color:var(--muted)">
+      İpuçları: <span class="kbd">Space</span> daha büyük patlama; <span class="kbd">Enter</span> ekranın ortasında peri tozu. 
+      Face Mode yalnızca <b>HTTPS</b> (veya <b>localhost</b>) altında çalışır.
+    </div>
+  </aside>
+</div>
+
+<video id="cam" playsinline muted autoplay></video>
+
+<!-- Tone.js -->
+<script src="https://unpkg.com/tone@14.8.49/build/Tone.js"></script>
+<!-- MediaPipe Face Detection -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_detection/face_detection.js"></script>
+
+<script>
+// ===== Canvas & utils =====
+const cv = document.getElementById('view'); const ctx = cv.getContext('2d');
+let W=0,H=0; function resize(){ const r=window.devicePixelRatio||1; const w=cv.clientWidth, h=cv.clientHeight; cv.width=w*r; cv.height=h*r; W=cv.width; H=cv.height; ctx.setTransform(r,0,0,r,0,0);} window.addEventListener('resize',resize);
+
+// UI elements
+const burst   = document.getElementById('burst'); const burstV = document.getElementById('burstV');
+const trail   = document.getElementById('trail'); const trailV = document.getElementById('trailV');
+const rev     = document.getElementById('rev');   const revV   = document.getElementById('revV');
+const scaleSel= document.getElementById('scaleSel');
+const soundOn = document.getElementById('soundOn');
+[burst,trail,rev].forEach(el=>el.addEventListener('input',()=>{ burstV.textContent=burst.value; trailV.textContent=trail.value; revV.textContent=rev.value; }));
+
+// ===== Audio =====
+let started=false; let synth, reverbFx, filt;
+async function startAudio(){
+  await Tone.start();
+  reverbFx = new Tone.Reverb({decay:5, wet:parseFloat(rev.value)}).toDestination();
+  filt = new Tone.Filter(1200,'lowpass').connect(reverbFx);
+  synth = new Tone.PolySynth(Tone.Synth,{
+    oscillator:{type:'triangle'},
+    envelope:{attack:0.01, decay:0.2, sustain:0.2, release:0.8}
+  }).connect(filt);
+  started=true;
+}
+rev.addEventListener('input',()=>{ if(reverbFx) reverbFx.wet.value=parseFloat(rev.value); });
+
+const scales = {
+  pentD:[62,64,66,69,71,74], // D E F# A B D
+  minorA:[57,59,60,62,64,65,67,69,71,72], // A natural minor extended
+  wholetone:[60,62,64,66,68,70,72] // C whole tone
+};
+function midiToFreq(m){ return 440*Math.pow(2,(m-69)/12); }
+function pickNoteFromKey(code){
+  // map alphanumerics to index
+  const s = scales[{pentD:'pentD',minorA:'minorA',wholetone:'wholetone'}[scaleSel.value]] || scales.pentD;
+  const mapString = "1234567890qwertyuiopasdfghjklzxcvbnm";
+  const idx = Math.max(0, mapString.indexOf(code.toLowerCase()));
+  const base = s[idx % s.length];
+  const octaveShift = Math.floor(idx / s.length)*12;
+  return base + octaveShift;
+}
+
+// ===== Sparkle system =====
+const rand = (a,b)=>a+Math.random()*(b-a);
+const colors = ["#a7e1ff","#ffd6ff","#caffbf","#fff3b0","#e0c3fc"];
+let particles = [];
+function spawnBurst(x,y,count,boost=1){
+  for(let i=0;i<count;i++){
+    const ang = Math.random()*Math.PI*2;
+    const sp  = rand(0.4,2.5)*boost;
+    particles.push({
+      x,y, vx:Math.cos(ang)*sp, vy:Math.sin(ang)*sp - rand(0.2,0.9),
+      life:rand(0.5,1.5), age:0, size:rand(2,5)*boost, col:colors[i%colors.length]
+    });
+  }
+}
+function update(dt){
+  for(const p of particles){ p.age += dt; p.x += p.vx*60*dt; p.y += p.vy*60*dt; p.vy += 0.25*dt; }
+  particles = particles.filter(p=>p.age<p.life);
+}
+function draw(){
+  // trail
+  ctx.globalCompositeOperation='source-over';
+  ctx.fillStyle = `rgba(10,15,30,${1-parseFloat(trail.value)})`;
+  ctx.fillRect(0,0,W,H);
+  // glow & particles
+  ctx.globalCompositeOperation='lighter';
+  for(const p of particles){
+    const t = 1 - (p.age/p.life);
+    const r = p.size*(0.5+0.8*t);
+    const g = ctx.createRadialGradient(p.x,p.y,0,p.x,p.y,r);
+    g.addColorStop(0, p.col);
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(p.x,p.y,r*1.2,0,Math.PI*2); ctx.fill();
+  }
+  ctx.globalCompositeOperation='source-over';
+}
+
+// ===== Keyboard input =====
+window.addEventListener('keydown',(e)=>{
+  if(e.repeat) return;
+  const rect=cv.getBoundingClientRect();
+  // position by key cluster
+  const key = e.key.toLowerCase();
+  const cl1 = "1234567890"; const cl2="qwertyuiop"; const cl3="asdfghjkl"; const cl4="zxcvbnm";
+  let yFrac = 0.25;
+  if(cl2.includes(key)) yFrac=0.4; else if(cl3.includes(key)) yFrac=0.6; else if(cl4.includes(key)) yFrac=0.75;
+  let xFrac = Math.random(); // playful
+  // special keys
+  if(e.key === ' ') { xFrac = 0.5; yFrac = 0.5; spawnBurst(W*xFrac,H*yFrac, parseInt(burst.value)*2, 1.4); playNote('big'); return; }
+  if(e.key === 'Enter'){ xFrac = 0.5; yFrac = 0.5; spawnBurst(W*xFrac,H*yFrac, parseInt(burst.value)*1.2, 1.2); playNote('enter'); return; }
+  spawnBurst(W*xFrac, H*yFrac, parseInt(burst.value), 1.0);
+  playNote(key);
+});
+function playNote(code){
+  if(!started || !soundOn.checked) return;
+  const midi = pickNoteFromKey(code);
+  const freq = midiToFreq(midi);
+  const vel = 0.6 + Math.random()*0.4;
+  synth.triggerAttackRelease(freq, 0.18, undefined, vel);
+}
+
+// ===== Face Mode (optional) =====
+const video = document.getElementById('cam');
+const statusEl = document.getElementById('status');
+let faceOn=false, faceReady=false, faceDet=null, camCtl=null, lastFace=null;
+
+function uiStatus(msg){ statusEl.textContent = msg || ''; }
+
+async function ensureCamera(){
+  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('getUserMedia desteklenmiyor.');
+  const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'user', width:{ideal:1280}, height:{ideal:720}}, audio:false});
+  video.srcObject = stream; await video.play();
+}
+
+async function startFace(){
+  if(faceOn){ faceOn=false; document.getElementById('btnFace').textContent='Face Mode: Off'; uiStatus(''); return; }
+  try{
+    uiStatus('Starting camera…');
+    if(!window.isSecureContext) uiStatus('Uyarı: HTTPS değil. iOS/Safari kamerayı engelleyebilir.');
+    await ensureCamera();
+    faceDet = new FaceDetection.FaceDetection({ locateFile: (f)=>`https://cdn.jsdelivr.net/npm/@mediapipe/face_detection/${f}` });
+    faceDet.setOptions({model: 'short', minDetectionConfidence: 0.6});
+    faceDet.onResults((res)=>{ lastFace = res.detections && res.detections[0] ? res.detections[0] : null; });
+    camCtl = new Camera(video, { onFrame: async()=>{ await faceDet.send({image: video}); }, width:1280, height:720 });
+    camCtl.start();
+    faceOn=true; faceReady=true;
+    document.getElementById('btnFace').textContent='Face Mode: On';
+    uiStatus('Face Mode aktif.');
+  }catch(err){
+    console.error(err); uiStatus('Face Mode başlatılamadı: ' + (err.message || err));
+  }
+}
+document.getElementById('btnFace').onclick = startFace;
+
+// ===== Start button (Audio + optional Camera later) =====
+document.getElementById('btnStart').onclick = async ()=>{
+  try{
+    await startAudio();
+    document.getElementById('btnStart').disabled = true;
+    document.getElementById('btnStart').textContent = 'Audio Ready 🎶';
+  }catch(err){ uiStatus('Audio başlayamadı: '+(err.message||err)); }
+};
+
+// ===== Fairy aura from face =====
+function drawFaceAura(){
+  if(!faceOn || !lastFace) return;
+  // get bounding box
+  const bb = lastFace.locationData.relativeBoundingBox;
+  const cx = (bb.xCenter || (bb.xMin + bb.width*0.5)) * W;
+  const cy = (bb.yCenter || (bb.yMin + bb.height*0.5)) * H;
+  const r  = Math.max(W,H) * 0.08;
+  // wing-like sparkles
+  for(let i=0;i<6;i++){
+    const ang = (-0.6 + i*0.24) + Math.sin(performance.now()*0.001+i)*0.1;
+    const x = cx + Math.cos(ang)*r*1.8;
+    const y = cy + Math.sin(ang)*r*0.9;
+    spawnBurst(x,y,4,0.7);
+  }
+  // halo
+  const g = ctx.createRadialGradient(cx,cy,0,cx,cy,r*2.2);
+  g.addColorStop(0,'rgba(200,220,255,0.20)'); g.addColorStop(1,'rgba(200,220,255,0)');
+  ctx.fillStyle=g; ctx.beginPath(); ctx.arc(cx,cy,r*2.2,0,Math.PI*2); ctx.fill();
+}
+
+// ===== Main loop =====
+let tPrev=performance.now();
+function loop(){
+  resize();
+  const t=performance.now(); const dt=Math.min(0.033,(t-tPrev)/1000); tPrev=t;
+  update(dt); draw(); drawFaceAura();
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
